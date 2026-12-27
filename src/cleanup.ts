@@ -287,7 +287,8 @@ async function rmExcept(dirName: string, keepPrefix: Set<string>, checkTimestamp
       name = name.slice(0, idx);
     }
 
-    if (!keepPrefix.has(name)) {
+    // Newer Cargo versions store `build/<package>/<hash>/`, so the entry has no hash to strip
+    if (!keepPrefix.has(name) && !keepPrefix.has(dirent.name)) {
       await rm(dir.path, dirent);
     }
   }
