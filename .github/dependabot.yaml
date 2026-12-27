@@ -3,9 +3,7 @@
 version: 2
 updates:
   - package-ecosystem: cargo
-    directories:
-      - tests
-      - tests/wasm-workspace
+    directory: /tests
     schedule:
       interval: weekly
     # https://docs.github.com/en/code-security/dependabot/working-with-dependabot/dependabot-options-reference#groups--
