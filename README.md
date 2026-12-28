@@ -27,14 +27,14 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal
       # S3 env vars injected by runner — action auto-detects S3 mode
-      - uses: silafood/rust-cache-s3@v2.0.0
+      - uses: silafood/rust-cache-s3@v2
       - run: cargo build --release
 ```
 
 ### Example — Explicit S3 provider
 
 ```yaml
-- uses: silafood/rust-cache-s3@v2.0.0
+- uses: silafood/rust-cache-s3@v2
   with:
     cache-provider: s3
 ```
@@ -50,7 +50,7 @@ jobs:
 # before the plugin, as the cache uses the current rustc version as its cache key
 - run: rustup toolchain install stable --profile minimal
 
-- uses: silafood/rust-cache-s3@v2.0.0
+- uses: silafood/rust-cache-s3@v2
   with:
     # The prefix cache key, this can be changed to start a new cache manually.
     # default: "v0-rust"
