@@ -230611,6 +230611,8 @@ function getIDToken(aud) {
  */
 
 //# sourceMappingURL=core.js.map
+// EXTERNAL MODULE: external "util"
+var external_util_ = __nccwpck_require__(39023);
 ;// CONCATENATED MODULE: ./node_modules/@actions/glob/lib/internal-glob-options-helper.js
 
 /**
@@ -231453,8 +231455,6 @@ class DefaultGlobber {
 //# sourceMappingURL=internal-globber.js.map
 // EXTERNAL MODULE: external "stream"
 var external_stream_ = __nccwpck_require__(2203);
-// EXTERNAL MODULE: external "util"
-var external_util_ = __nccwpck_require__(39023);
 ;// CONCATENATED MODULE: ./node_modules/@actions/glob/lib/internal-hash-files.js
 var internal_hash_files_awaiter = (undefined && undefined.__awaiter) || function (thisArg, _arguments, P, generator) {
     function adopt(value) { return value instanceof P ? value : new P(function (resolve) { resolve(value); }); }
@@ -277658,6 +277658,28 @@ async function getCmdOutput(cmdFormat, cmd, options = {}) {
     }
     return stdout;
 }
+function getCacheMode() {
+    return (process.env["ACTIONS_CACHE_MODE"] || "").trim().toLowerCase();
+}
+// The runner exposes the effective GitHub cache permissions to actions:
+// https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#controlling-cache-access-with-cache-mode
+function hasCachePermission(provider, permission) {
+    if (provider.name !== "github")
+        return true;
+    switch (getCacheMode()) {
+        case "none":
+            return false;
+        case "read":
+            return permission === "read";
+        case "write":
+            return true;
+        case "write-only":
+            return permission === "write";
+        default:
+            // Match the GitHub cache toolkit's permissive fallback for unknown modes.
+            return true;
+    }
+}
 function getCacheProvider() {
     let cacheProvider = getInput("cache-provider");
     if (process.env["RUNS_ON_S3_BUCKET_CACHE"] && cacheProvider === "github") {
@@ -277700,7 +277722,7 @@ async function utils_exists(path) {
 
 
 
-const SAVE_TARGETS = new Set(["lib", "proc-macro"]);
+const SAVE_TARGETS = new Set(["lib", "cdylib", "dylib", "rlib", "staticlib", "proc-macro"]);
 class Workspace {
     constructor(root, target) {
         this.root = root;
@@ -277709,6 +277731,7 @@ class Workspace {
     async getPackages(cmdFormat, filter, extraArgs) {
         const cmd = "cargo metadata --all-features --format-version 1" + (extraArgs ? ` ${extraArgs}` : "");
         let packages = [];
+        let workspaceRoot = this.root;
         try {
             core_debug(`collecting metadata for "${this.root}"`);
             const meta = JSON.parse(await getCmdOutput(cmdFormat, cmd, {
@@ -277716,6 +277739,7 @@ class Workspace {
                 env: { ...process.env, "CARGO_ENCODED_RUSTFLAGS": "" },
             }));
             core_debug(`workspace "${this.root}" has ${meta.packages.length} packages`);
+            workspaceRoot = meta.workspace_root;
             for (const pkg of meta.packages.filter(filter)) {
                 const targets = pkg.targets.filter((t) => t.kind.some((kind) => SAVE_TARGETS.has(kind))).map((t) => t.name);
                 packages.push({ name: pkg.name, version: pkg.version, targets, path: external_path_default().dirname(pkg.manifest_path) });
@@ -277724,13 +277748,16 @@ class Workspace {
         catch (err) {
             console.error(err);
         }
-        return packages;
+        return { packages, workspaceRoot };
     }
     async getPackagesOutsideWorkspaceRoot(cmdFormat) {
-        return await this.getPackages(cmdFormat, (pkg) => !pkg.manifest_path.startsWith(this.root));
+        const filter = (pkg) => !pkg.manifest_path.startsWith(this.root);
+        return (await this.getPackages(cmdFormat, filter)).packages;
     }
+    /** The workspace's members, and the root directory of the cargo workspace they belong to. */
     async getWorkspaceMembers(cmdFormat) {
-        return await this.getPackages(cmdFormat, (_) => true, "--no-deps");
+        const { packages, workspaceRoot } = await this.getPackages(cmdFormat, (_) => true, "--no-deps");
+        return { members: packages, workspaceRoot };
     }
 }
 
@@ -277823,14 +277850,9 @@ class CacheConfig {
         // The env vars are sorted, matched by prefix and hashed into the
         // resulting environment hash.
         let hasher = external_crypto_default().createHash("sha1");
-        const rustVersions = Array.from(await getRustVersions(cmdFormat));
-        // Doesn't matter how they're sorted, just as long as it's deterministic.
-        rustVersions.sort();
+        const rustVersions = (self.keyRust = await getRustVersions(cmdFormat));
         for (const rustVersion of rustVersions) {
-            const { release, host, "commit-hash": commitHash } = rustVersion;
-            const keyRust = `${release} ${host} ${commitHash}`;
-            hasher.update(keyRust);
-            self.keyRust.push(keyRust);
+            hasher.update(rustVersion);
         }
         // these prefixes should cover most of the compiler / rust / cargo keys
         const envPrefixes = ["CARGO", "CC", "CFLAGS", "CXX", "CMAKE", "RUST"];
@@ -277876,9 +277898,15 @@ class CacheConfig {
             for (const workspace of workspaces) {
                 const root = workspace.root;
                 keyFiles.push(...(await globFiles(`${root}/**/.cargo/config.toml\n${root}/**/rust-toolchain\n${root}/**/rust-toolchain.toml`)));
-                const workspaceMembers = await workspace.getWorkspaceMembers(cmdFormat);
-                const cargo_manifests = sort_and_uniq(workspaceMembers.map((member) => external_path_default().join(member.path, "Cargo.toml")));
-                for (const cargo_manifest of cargo_manifests) {
+                const { members, workspaceRoot } = await workspace.getWorkspaceMembers(cmdFormat);
+                const cargo_manifests = members.map((member) => external_path_default().join(member.path, "Cargo.toml"));
+                // A virtual workspace's root manifest belongs to no member, yet its `[profile]` and `[patch]`
+                // sections apply to every member.
+                const root_manifest = external_path_default().join(workspaceRoot, "Cargo.toml");
+                if (await utils_exists(root_manifest)) {
+                    cargo_manifests.push(root_manifest);
+                }
+                for (const cargo_manifest of sort_and_uniq(cargo_manifests)) {
                     try {
                         const content = await promises_default().readFile(cargo_manifest, { encoding: "utf8" });
                         // Use any since TomlPrimitive is not exposed
@@ -277889,12 +277917,16 @@ class CacheConfig {
                                 pack["version"] = "0.0.0";
                             }
                         }
-                        for (const prefix of ["", "build-", "dev-"]) {
-                            const section_name = `${prefix}dependencies`;
-                            if (!(section_name in parsed)) {
+                        const workspace_table = parsed.workspace ?? {};
+                        if ("package" in workspace_table && "version" in workspace_table.package) {
+                            workspace_table.package["version"] = "0.0.0";
+                        }
+                        const dependency_tables = ["", "build-", "dev-"].map((prefix) => parsed[`${prefix}dependencies`]);
+                        dependency_tables.push(workspace_table.dependencies);
+                        for (const deps of dependency_tables) {
+                            if (deps === undefined) {
                                 continue;
                             }
-                            const deps = parsed[section_name];
                             for (const key of Object.keys(deps)) {
                                 const dep = deps[key];
                                 try {
@@ -277919,7 +277951,7 @@ class CacheConfig {
                         keyFiles.push(cargo_manifest);
                     }
                 }
-                const cargo_lock = external_path_default().join(workspace.root, "Cargo.lock");
+                const cargo_lock = external_path_default().join(workspaceRoot, "Cargo.lock");
                 if (await utils_exists(cargo_lock)) {
                     try {
                         const content = await promises_default().readFile(cargo_lock, { encoding: "utf8" });
@@ -278063,7 +278095,7 @@ async function getRustVersions(cmdFormat) {
             return await getCmdOutput(cmdFormat, "rustup toolchain list --quiet");
         }
         catch (e) {
-            warning(`Error running rustup toolchain list, falling back to default toolchain only: ${e}`);
+            info(`Error running rustup toolchain list, falling back to default toolchain only: ${e}`);
             return undefined;
         }
     })();
@@ -278076,7 +278108,10 @@ async function getRustVersions(cmdFormat) {
             versions.add(parseRustVersion(await getCmdOutput(cmdFormat, `rustup run ${toolchain} rustc -vV`)));
         }
     }
-    return versions;
+    const rustVersions = Array.from(versions);
+    // Doesn't matter how they're sorted, just as long as it's deterministic.
+    rustVersions.sort();
+    return rustVersions;
 }
 function parseRustVersion(stdout) {
     const splits = stdout
@@ -278084,7 +278119,8 @@ function parseRustVersion(stdout) {
         .filter(Boolean)
         .map((s) => s.split(":").map((s) => s.trim()))
         .filter((s) => s.length === 2);
-    return Object.fromEntries(splits);
+    const { release, host, "commit-hash": commitHash } = Object.fromEntries(splits);
+    return `${release} ${host} ${commitHash}`;
 }
 async function globFiles(pattern) {
     const globber = await create(pattern, {
@@ -278133,14 +278169,18 @@ async function cleanTargetDir(targetDir, packages, checkTimestamp = false) {
     for await (const dirent of dir) {
         if (dirent.isDirectory()) {
             let dirName = external_path_default().join(dir.path, dirent.name);
-            // is it a profile dir, or a nested target dir?
-            let isNestedTarget = (await utils_exists(external_path_default().join(dirName, "CACHEDIR.TAG"))) || (await utils_exists(external_path_default().join(dirName, ".rustc_info.json")));
+            // Target-triple directories do not contain Cargo's target directory
+            // markers, so identify profiles by their artifact directories as well.
+            const isProfile = dirent.name === "tests" ||
+                (await utils_exists(external_path_default().join(dirName, "build"))) ||
+                (await utils_exists(external_path_default().join(dirName, ".fingerprint"))) ||
+                (await utils_exists(external_path_default().join(dirName, "deps")));
             try {
-                if (isNestedTarget) {
-                    await cleanTargetDir(dirName, packages, checkTimestamp);
+                if (isProfile) {
+                    await cleanProfileTarget(dirName, packages, checkTimestamp);
                 }
                 else {
-                    await cleanProfileTarget(dirName, packages, checkTimestamp);
+                    await cleanTargetDir(dirName, packages, checkTimestamp);
                 }
             }
             catch { }
@@ -278159,12 +278199,12 @@ async function cleanProfileTarget(profileDir, packages, checkTimestamp = false) 
         try {
             // https://github.com/vertexclique/kaos/blob/9876f6c890339741cc5be4b7cb9df72baa5a6d79/src/cargo.rs#L25
             // https://github.com/eupn/macrotest/blob/c4151a5f9f545942f4971980b5d264ebcd0b1d11/src/cargo.rs#L27
-            cleanTargetDir(external_path_default().join(profileDir, "target"), packages, checkTimestamp);
+            await cleanTargetDir(external_path_default().join(profileDir, "target"), packages, checkTimestamp);
         }
         catch { }
         try {
             // https://github.com/dtolnay/trybuild/blob/eec8ca6cb9b8f53d0caf1aa499d99df52cae8b40/src/cargo.rs#L50
-            cleanTargetDir(external_path_default().join(profileDir, "trybuild"), packages, checkTimestamp);
+            await cleanTargetDir(external_path_default().join(profileDir, "trybuild"), packages, checkTimestamp);
         }
         catch { }
         // Delete everything else.
@@ -278189,10 +278229,10 @@ async function cleanProfileTarget(profileDir, packages, checkTimestamp = false) 
 async function getCargoBins() {
     const bins = new Set();
     try {
-        const { installs } = JSON.parse(await external_fs_default().promises.readFile(external_path_default().join(CARGO_HOME, ".crates2.json"), "utf8"));
-        for (const pkg of Object.values(installs)) {
-            for (const bin of pkg.bins) {
-                bins.add(bin);
+        const dir = await external_fs_default().promises.opendir(external_path_default().join(CARGO_HOME, "bin"));
+        for await (const dirent of dir) {
+            if (dirent.isFile()) {
+                bins.add(dirent.name);
             }
         }
     }
@@ -278206,13 +278246,10 @@ async function getCargoBins() {
  * @param oldBins The binaries that existed when the action started.
  */
 async function cleanBin(oldBins) {
-    const bins = await getCargoBins();
-    for (const bin of oldBins) {
-        bins.delete(bin);
-    }
+    const binsToRemove = new Set(oldBins);
     const dir = await external_fs_default().promises.opendir(external_path_default().join(CARGO_HOME, "bin"));
     for await (const dirent of dir) {
-        if (dirent.isFile() && !bins.has(dirent.name)) {
+        if (dirent.isFile() && binsToRemove.has(dirent.name)) {
             await cleanup_rm(dir.path, dirent);
         }
     }
@@ -278220,7 +278257,7 @@ async function cleanBin(oldBins) {
 async function cleanRegistry(packages, crates = true) {
     // remove `.cargo/credentials.toml`
     try {
-        const credentials = external_path_default().join(CARGO_HOME, ".cargo", "credentials.toml");
+        const credentials = external_path_default().join(CARGO_HOME, "credentials.toml");
         core_debug(`deleting "${credentials}"`);
         await external_fs_default().promises.unlink(credentials);
     }
@@ -278360,12 +278397,19 @@ const ONE_WEEK = 7 * 24 * 3600 * 1000;
 /**
  * Removes all files or directories in `dirName` matching some criteria.
  *
- * When the `checkTimestamp` flag is set, this will also remove anything older
- * than one week.
+ * These two modes are mutually exclusive. When the `checkTimestamp` flag is
+ * set, this will remove anything older than one week and `keepPrefix` is
+ * ignored.
  *
  * Otherwise, it will remove everything that does not match any string in the
  * `keepPrefix` set.
  * The matching strips and trailing `-$hash` suffix.
+ *
+ * Cargo's newer `build-dir` layout (rust-lang/cargo#17258) nests the hash as
+ * a subdirectory instead of appending it, so entries there are bare package
+ * names with no suffix to strip. Check for an exact match first so those
+ * names (which may themselves contain hyphens) aren't mistaken for a
+ * `<name>-<hash>` entry from the old layout and truncated incorrectly.
  */
 async function rmExcept(dirName, keepPrefix, checkTimestamp = false) {
     const dir = await external_fs_default().promises.opendir(dirName);
@@ -278377,16 +278421,23 @@ async function rmExcept(dirName, keepPrefix, checkTimestamp = false) {
             if (isOutdated) {
                 await cleanup_rm(dir.path, dirent);
             }
-            return;
+            continue;
         }
         let name = dirent.name;
-        // strip the trailing hash
-        const idx = name.lastIndexOf("-");
-        if (idx !== -1) {
-            name = name.slice(0, idx);
-        }
+        // in Cargo's V1 layout, all packages are suffixed by their hash.
+        // in V2, all package hashes are subdirectories instead.
+        // Check both possible naming standards for packages and accept either.
+        // v2 package format
         if (!keepPrefix.has(name)) {
-            await cleanup_rm(dir.path, dirent);
+            // now check for v1 package format
+            // strip the trailing hash
+            const idx = name.lastIndexOf("-");
+            if (idx !== -1) {
+                name = name.slice(0, idx);
+            }
+            if (!keepPrefix.has(name)) {
+                await cleanup_rm(dir.path, dirent);
+            }
         }
     }
 }
@@ -278414,6 +278465,7 @@ async function cleanup_rmRF(dirName) {
 
 
 
+
 process.on("uncaughtException", (e) => {
     core_error(e.message);
     if (e.stack) {
@@ -278424,6 +278476,10 @@ async function run() {
     const cacheProvider = getCacheProvider();
     const save = getInput("save-if").toLowerCase() || "true";
     if (!(cacheProvider.cache.isFeatureAvailable() && save === "true")) {
+        return;
+    }
+    if (!hasCachePermission(cacheProvider, "write")) {
+        info(`Cache save skipped: the effective cache-mode '${getCacheMode()}' does not permit writes.`);
         return;
     }
     try {
@@ -278443,8 +278499,8 @@ async function run() {
         for (const workspace of config.workspaces) {
             const packages = await workspace.getPackagesOutsideWorkspaceRoot(config.cmdFormat);
             if (workspaceCrates === "true") {
-                const wsMembers = await workspace.getWorkspaceMembers(config.cmdFormat);
-                packages.push(...wsMembers);
+                const { members } = await workspace.getWorkspaceMembers(config.cmdFormat);
+                packages.push(...members);
             }
             allPackages.push(...packages);
             try {
@@ -278495,7 +278551,7 @@ async function macOsWorkaround() {
     try {
         // Workaround for https://github.com/actions/cache/issues/403
         // Also see https://github.com/rust-lang/cargo/issues/8603
-        await exec_exec("sudo", ["/usr/sbin/purge"], { silent: true });
+        await (0,external_util_.promisify)(external_child_process_.execFile)("sudo", ["/usr/sbin/purge"]);
     }
     catch { }
 }

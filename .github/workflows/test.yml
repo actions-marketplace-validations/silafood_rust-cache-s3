@@ -1,0 +1,43 @@
+name: test
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+
+      # dist/ is what users of the action run, so it must match src/
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm run prepare
+      - run: git diff --exit-code dist
+
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+
+      - name: Save and restore through a stand-in S3 server
+        run: |
+          pipx install 'moto[server]==5.*'
+          moto_server -p 5000 > /dev/null 2>&1 &
+          curl -s --retry 20 --retry-connrefused --retry-delay 1 -o /dev/null http://127.0.0.1:5000
+          node tests/s3.mjs
+
+      - name: Run the action itself, with GitHub's cache
+        uses: ./
+        with:
+          workspaces: tests
+      - run: cargo check --manifest-path tests/Cargo.toml
